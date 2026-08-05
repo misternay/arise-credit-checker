@@ -1,8 +1,9 @@
 // AriseCreditChecker — a native macOS menu bar app.
 //
-// Tracks remaining credit across one or more Arise (LiteLLM) API keys.
-// Each account polls GET {base_url}/key/info with a Bearer token; per-account
-// remaining = max_budget − spend (or shows spent when uncapped).
+// Tracks remaining budget across one or more Bifrost virtual keys.
+// Each account polls GET {base_url}/api/governance/virtual-keys/quota
+// and renders the full Bifrost quota model: budgets (with overrides +
+// per-model spend), rate limits, per-provider access, per-model configs.
 //
 // Built with AppKit: NSStatusItem + NSMenu. Single-file, no dependencies.
 
@@ -12,65 +13,127 @@ import Foundation
 // MARK: - Constants
 
 let appName = "Arise Credit"
-let defaultBaseURL = "https://arise-lite-llm-gw-1.arisetech.dev"
-let endpoint = "/key/info"
+let defaultBaseURL = "https://inf-bifrost.sandbox.vayu-krungthai.com"
+let endpoint = "/api/governance/virtual-keys/quota"
 let pollInterval: TimeInterval = 300 // 5 minutes
 
-// Accent colors matching the redesign mockup
-let accentOK      = NSColor(red: 16/255, green: 185/255, blue: 129/255, alpha: 1)  // #10b981
-let accentWarn    = NSColor(red: 245/255, green: 158/255, blue: 11/255, alpha: 1)  // #f59e0b
-let accentDanger  = NSColor(red: 239/255, green: 68/255, blue: 68/255, alpha: 1)   // #ef4444
-let accentUncapped = NSColor(red: 59/255, green: 130/255, blue: 246/255, alpha: 1) // #3b82f6
+// MARK: - Bifrost models
 
-// MARK: - Models
-
-struct Account: Codable, Equatable {
-    var id: String
-    var name: String
-    var baseURL: String
-    var apiKey: String
-}
-
-struct Settings: Codable {
-    var accounts: [Account] = []
-    var lastRefresh: Date?
-}
-
-struct KeyInfo: Decodable {
-    // LiteLLM wraps data; we walk key_info -> token (or info -> token) in fetch.
-    let keyAlias: String?
-    let spend: Double?
-    let maxBudget: Double?
-    let models: [String]?
+struct PerModelUsage: Decodable {
+    let model: String?
+    let provider: String?
+    let totalRequests: Int?
+    let totalTokens: Int?
+    let totalCost: Double?
 
     enum CodingKeys: String, CodingKey {
-        case keyAlias = "key_alias"
-        case spend
-        case maxBudget = "max_budget"
-        case models
+        case model, provider
+        case totalRequests = "total_requests"
+        case totalTokens = "total_tokens"
+        case totalCost = "total_cost"
+    }
+}
+
+struct Budget: Decodable {
+    var id: String?
+    var maxLimit: Double?
+    var resetDuration: String?
+    var lastReset: Date?
+    var currentUsage: Double?
+    var overrideAmount: Double?
+    var overrideMode: String?
+    var overrideCyclesRemaining: Int?
+    var perModelUsage: [PerModelUsage]?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case maxLimit = "max_limit"
+        case resetDuration = "reset_duration"
+        case lastReset = "last_reset"
+        case currentUsage = "current_usage"
+        case overrideAmount = "override_amount"
+        case overrideMode = "override_mode"
+        case overrideCyclesRemaining = "override_cycles_remaining"
+        case perModelUsage = "per_model_usage"
     }
 
-    /// Manual init from a raw JSON dictionary so we can also pull
-    /// `max_budget` out of the nested `litellm_budget_table` object that
-    /// some LiteLLM deployments put it under.
-    init?(from dict: [String: Any]) {
-        self.keyAlias = dict["key_alias"] as? String
-        self.spend = (dict["spend"] as? Double) ?? (dict["spend"] as? NSNumber)?.doubleValue
-        // max_budget can live at the top level OR under litellm_budget_table.
-        if let mb = dict["max_budget"] as? Double {
-            self.maxBudget = mb
-        } else if let mb = (dict["max_budget"] as? NSNumber)?.doubleValue {
-            self.maxBudget = mb
-        } else if let budget = dict["litellm_budget_table"] as? [String: Any] {
-            if let mb = budget["max_budget"] as? Double {
-                self.maxBudget = mb
-            } else {
-                self.maxBudget = (budget["max_budget"] as? NSNumber)?.doubleValue
-            }
-        } else {
-            self.maxBudget = nil
-        }
-        self.models = dict["models"] as? [String]
+    /// True when an override is actively adding to the limit right now.
+    var overrideActive: Bool {
+        (overrideAmount ?? 0) > 0 &&
+            (overrideMode != "cycles" || (overrideCyclesRemaining ?? 0) > 0)
+    }
+
+    /// `effective_max_limit` if present; else max_limit + active override.
+    var effectiveLimit: Double {
+        (maxLimit ?? 0) + (overrideActive ? (overrideAmount ?? 0) : 0)
+    }
+}
+
+struct RateLimit: Decodable {
+    var tokenMax: Double?
+    var tokenCurrent: Double?
+    var tokenReset: String?
+    var requestMax: Double?
+    var requestCurrent: Double?
+    var requestReset: String?
+
+    enum CodingKeys: String, CodingKey {
+        case tokenMax = "token_max_limit"
+        case tokenCurrent = "token_current_usage"
+        case tokenReset = "token_reset_duration"
+        case requestMax = "request_max_limit"
+        case requestCurrent = "request_current_usage"
+        case requestReset = "request_reset_duration"
+    }
+
+    var isEmpty: Bool {
+        tokenMax == nil && requestMax == nil
+    }
+}
+
+struct ProviderConfig: Decodable {
+    let provider: String?
+    let allowedModels: [String]?
+    let blacklistedModels: [String]?
+    let budgets: [Budget]?
+
+    enum CodingKeys: String, CodingKey {
+        case provider
+        case allowedModels = "allowed_models"
+        case blacklistedModels = "blacklisted_models"
+        case budgets
+    }
+}
+
+struct ModelConfig: Decodable {
+    let modelName: String?
+    let provider: String?
+    let budgets: [Budget]?
+    let rateLimit: RateLimit?
+
+    enum CodingKeys: String, CodingKey {
+        case modelName = "model_name"
+        case provider
+        case budgets
+        case rateLimit = "rate_limit"
+    }
+}
+
+struct QuotaResponse: Decodable {
+    let virtualKeyName: String?
+    let isActive: Bool?
+    let budgets: [Budget]?
+    let rateLimit: RateLimit?
+    let providerConfigs: [ProviderConfig]?
+    let modelConfigs: [ModelConfig]?
+
+    enum CodingKeys: String, CodingKey {
+        case virtualKeyName = "virtual_key_name"
+        case isActive = "is_active"
+        case budgets
+        case rateLimit = "rate_limit"
+        case providerConfigs = "provider_configs"
+        case modelConfigs = "model_configs"
     }
 }
 
@@ -88,16 +151,25 @@ enum FetchError: Error, LocalizedError {
 
 // MARK: - Settings store
 
-/// JSON persistence in ~/Library/Application Support/Arise Credit/settings.json
+struct Account: Codable, Equatable {
+    var id: String
+    var name: String
+    var baseURL: String
+    var apiKey: String
+}
+
+struct Settings: Codable {
+    var accounts: [Account] = []
+    var lastRefresh: Date?
+}
+
 final class SettingsStore {
     static let shared = SettingsStore()
 
     private let url: URL = {
         let fm = FileManager.default
         let base = try! fm.url(for: .applicationSupportDirectory,
-                               in: .userDomainMask,
-                               appropriateFor: nil,
-                               create: true)
+                               in: .userDomainMask, appropriateFor: nil, create: true)
         let dir = base.appendingPathComponent("Arise Credit", isDirectory: true)
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("settings.json")
@@ -130,14 +202,21 @@ final class SettingsStore {
 
 // MARK: - API
 
-func fetchKeyInfo(baseURL: String, apiKey: String, completion: @escaping (Result<KeyInfo, FetchError>) -> Void) {
-    guard let url = URL(string: baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + endpoint) else {
+func fetchQuota(baseURL: String, apiKey: String,
+                completion: @escaping (Result<QuotaResponse, FetchError>) -> Void) {
+    let trimmed = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    guard let url = URL(string: trimmed + endpoint) else {
         completion(.failure(.other("invalid URL")))
         return
     }
     var req = URLRequest(url: url, timeoutInterval: 15)
     req.httpMethod = "GET"
-    req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+    // sk-bf-* keys use Authorization: Bearer; custom keys use x-bf-vk header.
+    if apiKey.hasPrefix("sk-bf-") {
+        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+    } else {
+        req.setValue(apiKey, forHTTPHeaderField: "x-bf-vk")
+    }
     req.setValue("application/json", forHTTPHeaderField: "Accept")
 
     let task = URLSession.shared.dataTask(with: req) { data, response, error in
@@ -150,52 +229,49 @@ func fetchKeyInfo(baseURL: String, apiKey: String, completion: @escaping (Result
             return
         }
         guard (200...299).contains(http.statusCode) else {
-            completion(.failure(.http(http.statusCode, HTTPURLResponse.localizedString(forStatusCode: http.statusCode))))
+            // Try to extract a Bifrost-style error message.
+            var msg = HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
+            if let data = data,
+               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let err = root["error"] as? [String: Any], let m = err["message"] as? String {
+                msg = m
+            }
+            completion(.failure(.http(http.statusCode, msg)))
             return
         }
         guard let data = data else {
             completion(.failure(.other("empty body")))
             return
         }
-        // Parse the LiteLLM envelope. Try every known shape in order and
-        // surface the REAL error (not a swallowed one) so failures are debuggable.
-        let parse: (Data) -> Result<KeyInfo, FetchError> = { data in
-            guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                return .failure(.other("response is not a JSON object"))
-            }
-            // Dump the raw payload to Application Support so any future
-            // parse failure is inspectable.
-            dumpDebug(root)
-
-            // Candidates for the "token" object holding spend/budget.
-            // LiteLLM has used several envelopes across versions.
-            let envelope = (root["key_info"] as? [String: Any])
-                            ?? (root["info"] as? [String: Any])
-                            ?? root
-            let tokenCandidates: [[String: Any]] = [
-                (envelope["token"] as? [String: Any]) ?? [:],
-                envelope,   // sometimes the fields sit directly under info
-                root,       // sometimes no envelope at all
-            ]
-            for candidate in tokenCandidates where !candidate.isEmpty {
-                if let info = KeyInfo(from: candidate) {
-                    return .success(info)
-                }
-            }
-            return .failure(.other("could not find spend/budget in response (see debug dump)"))
+        // Detect a non-JSON body (e.g. an HTML login page or web UI served by
+        // the wrong host) and give an actionable message instead of a cryptic
+        // "parse error". This is the common failure when the gateway URL points
+        // at a web frontend instead of the API.
+        let ct = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+        let looksHTML = ct.contains("html") || data.prefix(20).contains(0x3C) /* "<" */
+        if looksHTML {
+            dumpDebug(data)
+            completion(.failure(.other(
+                "received HTML, not JSON — the Gateway URL probably points at a web page, not the API"
+            )))
+            return
         }
-        completion(parse(data))
+        dumpDebug(data)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        do {
+            let resp = try decoder.decode(QuotaResponse.self, from: data)
+            completion(.success(resp))
+        } catch {
+            completion(.failure(.other("parse error: \(error.localizedDescription)")))
+        }
     }
     task.resume()
 }
 
-/// Write the raw parsed response to ~/Library/Application Support/Arise Credit/
-/// last_response.json for debugging when a parse fails.
-private func dumpDebug(_ root: [String: Any]) {
+private func dumpDebug(_ data: Data) {
     guard let url = debugDumpURL else { return }
-    if let data = try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys]) {
-        try? data.write(to: url, options: .atomic)
-    }
+    try? data.write(to: url, options: .atomic)
 }
 
 private var debugDumpURL: URL? = {
@@ -209,122 +285,168 @@ private var debugDumpURL: URL? = {
     return dir.appendingPathComponent("last_response.json")
 }()
 
-// MARK: - Account state
+// MARK: - Duration + reset helpers
 
-enum AccountState {
-    case loading, ok, warn, danger, uncapped, error(String)
+let durationUnits: [Character: String] = [
+    "s": "second", "m": "minute", "h": "hour",
+    "d": "day", "w": "week", "M": "month", "Y": "year",
+]
+
+func parseDuration(_ code: String?) -> (n: Int, u: Character)? {
+    guard let code = code?.trimmingCharacters(in: .whitespaces) else { return nil }
+    guard let last = code.last, durationUnits[last] != nil else { return nil }
+    let num = String(code.dropLast())
+    guard let n = Int(num) else { return nil }
+    return (n, last)
 }
 
-func state(for info: KeyInfo?, error: FetchError?) -> AccountState {
-    if let error = error { return .error(error.errorDescription ?? "error") }
-    guard let info = info else { return .loading }
-    if let max = info.maxBudget, let spend = info.spend {
-        let pct = max > 0 ? spend / max * 100 : 0
-        if pct >= 90 { return .danger }
-        if pct >= 70 { return .warn }
-        return .ok
-    }
-    if info.spend != nil { return .uncapped }
-    return .loading
+func fmtDuration(_ code: String?) -> String {
+    guard let d = parseDuration(code) else { return code ?? "—" }
+    let name = durationUnits[d.u] ?? "cycle"
+    return d.n == 1 ? "per \(name)" : "per \(d.n) \(name)s"
 }
 
-func remaining(for info: KeyInfo?) -> Double? {
-    guard let info = info, let max = info.maxBudget, let spend = info.spend else { return nil }
-    return max - spend
-}
-
-// MARK: - Formatting
-
-func fmt(_ n: Double?) -> String {
-    guard let n = n else { return "—" }
-    let formatter = NumberFormatter()
-    formatter.numberStyle = .currency
-    formatter.locale = Locale(identifier: "en_US")
-    return formatter.string(from: NSNumber(value: n)) ?? "—"
-}
-
-func coloredCircle(color: NSColor, size: CGFloat = 10) -> NSImage {
-    let image = NSImage(size: NSSize(width: size, height: size))
-    image.lockFocus()
-    color.set()
-    let path = NSBezierPath(ovalIn: NSRect(x: 0, y: 0, width: size, height: size))
-    path.fill()
-    image.unlockFocus()
-    image.isTemplate = false
-    return image
-}
-
-func statusDot(for state: AccountState) -> NSImage? {
-    switch state {
-    case .ok:
-        return coloredCircle(color: accentOK)
-    case .warn:
-        return coloredCircle(color: accentWarn)
-    case .danger:
-        return coloredCircle(color: accentDanger)
-    case .uncapped:
-        return coloredCircle(color: accentUncapped)
-    case .error:
-        return symbolImage("exclamationmark.triangle.fill", description: "Error")
-    case .loading:
-        return symbolImage("hourglass", description: "Loading")
-    }
-}
-
-func symbolImage(_ name: String, description: String, color: NSColor? = nil) -> NSImage? {
-    if let color = color {
-        let config = NSImage.SymbolConfiguration(paletteColors: [color])
-        let image = NSImage(systemSymbolName: name, accessibilityDescription: description)?.withSymbolConfiguration(config)
-        image?.isTemplate = false
-        return image
-    } else {
-        guard let image = NSImage(systemSymbolName: name, accessibilityDescription: description) else {
-            return nil
+/// Compute the next reset time given a last-reset and a duration code,
+/// rolling forward if the stored last_reset is more than a cycle behind now.
+func nextReset(lastReset: Date?, code: String?) -> Date? {
+    guard let start = lastReset, let d = parseDuration(code) else { return nil }
+    let cal = Calendar.current
+    var t = start
+    var guardCount = 0
+    func step() {
+        switch d.u {
+        case "M": t = cal.date(byAdding: .month, value: d.n, to: t) ?? t
+        case "Y": t = cal.date(byAdding: .year, value: d.n, to: t) ?? t
+        default:
+            let ms: TimeInterval
+            switch d.u {
+            case "s": ms = 1
+            case "m": ms = 60
+            case "h": ms = 3600
+            case "d": ms = 86400
+            case "w": ms = 604800
+            default:  ms = 0
+            }
+            t = t.addingTimeInterval(ms * TimeInterval(d.n))
         }
-        image.isTemplate = true
-        return image
+    }
+    repeat {
+        step(); guardCount += 1
+    } while t <= Date() && guardCount < 1000
+    return t
+}
+
+// MARK: - Formatting + status
+
+func fmtMoney(_ v: Double?) -> String {
+    guard let v = v, !v.isNaN else { return "—" }
+    let abs = Swift.abs(v)
+    let dp = abs >= 1 ? 2 : (abs > 0 ? 4 : 2)
+    let nf = NumberFormatter()
+    nf.numberStyle = .currency
+    nf.currencyCode = "USD"
+    nf.minimumFractionDigits = 2
+    nf.maximumFractionDigits = dp
+    return nf.string(from: NSNumber(value: v)) ?? "—"
+}
+
+func fmtInt(_ v: Int?) -> String {
+    guard let v = v else { return "—" }
+    return NumberFormatter.localizedString(from: NSNumber(value: v), number: .decimal)
+}
+
+func fmtDate(_ d: Date?) -> String {
+    guard let d = d else { return "—" }
+    let df = DateFormatter()
+    df.dateStyle = .short
+    df.timeStyle = .short
+    return df.string(from: d)
+}
+
+/// Bifrost color scale: green / amber / orange / red.
+enum BudgetStatus {
+    case onTrack, approach, near, reached, unlimited
+
+    var glyph: String {
+        switch self {
+        case .onTrack: return "✓"
+        case .approach: return "⚠"
+        case .near: return "▲"
+        case .reached: return "⛔"
+        case .unlimited: return "∞"
+        }
     }
 }
 
-// MARK: - Menu builder
+func statusFor(pct: Double) -> BudgetStatus {
+    if pct >= 100 { return .reached }
+    if pct >= 90 { return .near }
+    if pct >= 70 { return .approach }
+    return .onTrack
+}
 
-final class CreditChecker: NSObject, NSMenuDelegate {
+func statusGlyph(_ s: BudgetStatus) -> String {
+    switch s {
+    case .onTrack: return "🟢"
+    case .approach: return "🟡"
+    case .near: return "🟠"
+    case .reached: return "🔴"
+    case .unlimited: return "🔵"
+    }
+}
+
+// MARK: - App
+
+final class CreditChecker {
     private let statusItem: NSStatusItem
     private var settings = SettingsStore.shared.load()
-    // Per-account fetched results (nil = not yet loaded).
-    private var results: [String: Result<KeyInfo, FetchError>] = [:]
-    // Pulse animation state
-    private var pulseTimer: Timer?
-    private var pulseAlpha: CGFloat = 1.0
-    private var pulseDirection: CGFloat = -1  // -1 fading out, +1 fading in
-    private weak var headerValueItem: NSMenuItem?
-    private var headerMainText: String = ""
-    private var headerTimeText: String = ""
+    private var results: [String: Result<QuotaResponse, FetchError>] = [:]
 
-    override init() {
+    private var headerItem = NSMenuItem(title: "Loading…", action: nil, keyEquivalent: "")
+    private let accountsMenuItem = NSMenuItem(title: "Accounts", action: nil, keyEquivalent: "")
+    private let addItem = NSMenuItem(title: "Add account…", action: #selector(onAdd), keyEquivalent: "n")
+    private let refreshItem = NSMenuItem(title: "Refresh now", action: #selector(onRefresh), keyEquivalent: "r")
+    private let quitItem = NSMenuItem(title: "Quit Arise Credit", action: #selector(onQuit), keyEquivalent: "q")
+
+    init() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        super.init()
-        statusItem.button?.image = symbolImage("hourglass", description: "Loading")
+        statusItem.button?.title = "⏳"
+        buildMenu()
+    }
+
+    private func buildMenu() {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        headerItem.isEnabled = false
+        menu.addItem(headerItem)
+        menu.addItem(.separator())
+
+        accountsMenuItem.submenu = NSMenu()
+        accountsMenuItem.isEnabled = true
+        menu.addItem(accountsMenuItem)
+        menu.addItem(.separator())
+
+        addItem.target = self
+        refreshItem.target = self
+        quitItem.target = self
+        menu.addItem(addItem)
+        menu.addItem(refreshItem)
+        menu.addItem(.separator())
+        menu.addItem(quitItem)
+
+        statusItem.menu = menu
         render()
     }
 
-    @objc private func onQuit() {
-        NSApp.terminate(nil)
-    }
-
     // MARK: actions
-    @objc private func onRefresh() {
-        refreshAll()
-    }
+    @objc private func onRefresh() { refreshAll() }
 
     @objc private func onAdd() {
         AccountEditor.present(mode: .add) { [weak self] result in
             guard let self = self, let result = result else { return }
-            var id = "acc-\(self.settings.accounts.count + 1)"
-            var n = self.settings.accounts.count + 1
+            var id = "acc-1"; var n = 1
             while self.settings.accounts.contains(where: { $0.id == id }) {
-                n += 1
-                id = "acc-\(n)"
+                n += 1; id = "acc-\(n)"
             }
             self.settings.accounts.append(Account(id: id, name: result.name, baseURL: result.baseURL, apiKey: result.apiKey))
             SettingsStore.shared.save(self.settings)
@@ -365,18 +487,16 @@ final class CreditChecker: NSObject, NSMenuDelegate {
         }
     }
 
+    @objc private func onQuit() { NSApp.terminate(nil) }
+
     // MARK: polling
     func refreshAll() {
-        if settings.accounts.isEmpty {
-            render()
-            return
-        }
+        if settings.accounts.isEmpty { render(); return }
         for account in settings.accounts {
-            fetchKeyInfo(baseURL: account.baseURL, apiKey: account.apiKey) { [weak self] result in
+            fetchQuota(baseURL: account.baseURL, apiKey: account.apiKey) { [weak self] result in
                 guard let self = self else { return }
                 DispatchQueue.main.async {
                     self.results[account.id] = result
-                    // Re-render as each result lands.
                     self.render()
                 }
             }
@@ -385,298 +505,308 @@ final class CreditChecker: NSObject, NSMenuDelegate {
         SettingsStore.shared.save(settings)
     }
 
-    private func getGlobalHeaderItems() -> [NSMenuItem] {
+    // MARK: render
+    func render() {
+        renderHeader()
+        renderAccounts()
+        renderStatusTitle()
+    }
+
+    private func renderHeader() {
         if settings.accounts.isEmpty {
-            let item = NSMenuItem(title: "No accounts — Add account…", action: nil, keyEquivalent: "")
-            item.isEnabled = false
-            return [item]
+            headerItem.title = "No accounts — Add account…"
+            return
         }
-        var totalRem: Double = 0, totalUncapped: Double = 0
-        var hasRem = false, hasUncapped = false
-        var errors = 0
+        var totalUsed: Double = 0, totalLimit: Double = 0
+        var hasBudget = false, errors = 0
         for account in settings.accounts {
             switch results[account.id] {
             case .none: break
             case .failure: errors += 1
-            case .success(let info):
-                if let rem = remaining(for: info) { totalRem += rem; hasRem = true }
-                else if let spend = info.spend { totalUncapped += spend; hasUncapped = true }
+            case .success(let q):
+                for b in q.budgets ?? [] {
+                    totalUsed += b.currentUsage ?? 0
+                    totalLimit += b.effectiveLimit
+                    if b.effectiveLimit > 0 { hasBudget = true }
+                }
             }
         }
-        
-        let headerLabel = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-        let labelAttr = NSAttributedString(string: "TOTAL CREDIT", attributes: [
-            .font: NSFont.systemFont(ofSize: 11, weight: .medium),
-            .foregroundColor: NSColor.secondaryLabelColor,
-            .kern: 0.3
-        ])
-        headerLabel.view = InfoMenuItemView(leftAttr: labelAttr)
-        headerLabel.isEnabled = true
-        
-        var mainText = "Loading…"
-        if hasRem || hasUncapped || errors > 0 {
-            var parts: [String] = []
-            if hasRem { parts.append("\(fmt(totalRem)) remaining") }
-            if hasUncapped { parts.append("\(fmt(totalUncapped)) spent (uncapped)") }
-            if errors > 0 { parts.append("\(errors) error\(errors == 1 ? "" : "s")") }
-            mainText = parts.joined(separator: " · ")
+        var parts: [String] = []
+        if hasBudget {
+            let rem = max(0, totalLimit - totalUsed)
+            let pct = totalLimit > 0 ? totalUsed / totalLimit * 100 : 0
+            parts.append("\(fmtMoney(rem)) remaining of \(fmtMoney(totalLimit)) (\(String(format: "%.1f", pct))% used)")
         }
-        
-        headerMainText = mainText
-        let updatedStr = getUpdatedTimeText()
-        headerTimeText = updatedStr
-        
-        let headerValue = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-        let leftAttr = NSAttributedString(string: mainText, attributes: [
-            .font: NSFont.systemFont(ofSize: 16, weight: .bold),
-            .foregroundColor: NSColor.white
-        ])
-        let rightAttr = NSAttributedString(string: updatedStr, attributes: [
-            .font: NSFont.systemFont(ofSize: 11, weight: .regular),
-            .foregroundColor: NSColor.secondaryLabelColor.withAlphaComponent(pulseAlpha)
-        ])
-        
-        let valView = InfoMenuItemView(leftAttr: leftAttr, rightAttr: rightAttr, rightInset: 10, topInset: 3, bottomInset: 3, height: 28)
-        headerValue.view = valView
-        headerValue.isEnabled = true
-        headerValueItem = headerValue
-        
-        return [headerLabel, headerValue]
+        if errors > 0 { parts.append("\(errors) error\(errors == 1 ? "" : "s")") }
+        let ts = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .short)
+        headerItem.title = parts.isEmpty ? "Loading…   ·   updated \(ts)"
+                                      : parts.joined(separator: " · ") + "   ·   updated \(ts)"
     }
 
-    private func getUpdatedTimeText() -> String {
-        guard let lastRefresh = settings.lastRefresh else {
-            return "Updated never"
-        }
-        let minutes = Int(Date().timeIntervalSince(lastRefresh) / 60)
-        if minutes == 0 {
-            return "Updated just now"
+    private func renderAccounts() {
+        let submenu = NSMenu()
+        submenu.autoenablesItems = false
+        if settings.accounts.isEmpty {
+            let item = NSMenuItem(title: "No accounts yet — use “Add account…”", action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            submenu.addItem(item)
         } else {
-            return "Updated \(minutes)m ago"
-        }
-    }
-
-    // MARK: render
-    func render() {
-        renderStatusTitle()
-
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        menu.minimumWidth = 300
-        menu.delegate = self
-
-        // 1. Header
-        let headers = getGlobalHeaderItems()
-        for h in headers { menu.addItem(h) }
-        
-        menu.addItem(.separator())
-
-        // 2. Accounts
-        if !settings.accounts.isEmpty {
-            let activeLabel = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-            let activeAttr = NSAttributedString(string: "ACTIVE ACCOUNTS", attributes: [
-                .font: NSFont.systemFont(ofSize: 10, weight: .semibold),
-                .foregroundColor: NSColor.secondaryLabelColor,
-                .kern: 0.5
-            ])
-            activeLabel.view = InfoMenuItemView(leftAttr: activeAttr)
-            activeLabel.isEnabled = true
-            menu.addItem(activeLabel)
-            
             for account in settings.accounts {
-                menu.addItem(buildAccountRow(for: account))
+                submenu.addItem(buildAccountRow(for: account))
             }
         }
-        menu.addItem(.separator())
-
-        // 3. Actions
-        let add = NSMenuItem(title: "", action: #selector(onAdd), keyEquivalent: "n")
-        add.target = self
-        add.view = ActionMenuItemView(name: "Add account", shortcut: "⌘N", icon: symbolImage("plus.circle", description: "Add account"))
-        add.isEnabled = true
-        menu.addItem(add)
-
-        let refresh = NSMenuItem(title: "", action: #selector(onRefresh), keyEquivalent: "r")
-        refresh.target = self
-        refresh.view = ActionMenuItemView(name: "Refresh now", shortcut: "⌘R", icon: symbolImage("arrow.clockwise", description: "Refresh now"))
-        refresh.isEnabled = true
-        menu.addItem(refresh)
-
-        menu.addItem(.separator())
-
-        let quit = NSMenuItem(title: "", action: #selector(onQuit), keyEquivalent: "q")
-        quit.target = self
-        quit.view = ActionMenuItemView(name: "Quit Arise Credit", shortcut: "⌘Q", icon: symbolImage("power", description: "Quit"))
-        quit.isEnabled = true
-        menu.addItem(quit)
-
-        statusItem.menu = menu
+        accountsMenuItem.submenu = submenu
     }
 
     private func buildAccountRow(for account: Account) -> NSMenuItem {
         let result = results[account.id]
-        let info: KeyInfo? = { if case .success(let i) = result { return i } else { return nil } }()
+        let quota: QuotaResponse? = { if case .success(let q) = result { return q } else { return nil } }()
         let err: FetchError? = { if case .failure(let e) = result { return e } else { return nil } }()
-        let st = state(for: info, error: err)
 
+        // Headline: status glyph + name + remaining/spent.
+        let glyph: String
         let balance: String
-        var balanceColor: NSColor = .labelColor
-        switch st {
-        case .loading: balance = "…"
-        case .error(_): 
-            balance = "⚠ Error"
-            balanceColor = accentDanger
-        default:
-            if let rem = remaining(for: info) { 
-                balance = fmt(rem)
-                balanceColor = accentOK
+        if let err = err {
+            glyph = "⚠️"; balance = err.errorDescription ?? "error"
+        } else if let quota = quota {
+            let used = (quota.budgets ?? []).reduce(0) { $0 + ($1.currentUsage ?? 0) }
+            let limit = (quota.budgets ?? []).reduce(0) { $0 + $1.effectiveLimit }
+            if limit > 0 {
+                let pct = used / limit * 100
+                glyph = statusGlyph(statusFor(pct: pct))
+                balance = "\(fmtMoney(max(0, limit - used))) left"
+            } else if used > 0 {
+                glyph = "🔵"; balance = "\(fmtMoney(used)) spent"
+            } else {
+                glyph = "🟢"; balance = "unlimited"
             }
-            else if let spend = info?.spend { 
-                balance = "\(fmt(spend)) spent" 
-                balanceColor = accentUncapped
-            }
-            else { balance = "—" }
+        } else {
+            glyph = "⏳"; balance = "…"
         }
-
-        let head = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-        head.view = AccountMenuItemView(name: account.name, balance: balance, balanceColor: balanceColor, dotImage: statusDot(for: st))
+        let head = NSMenuItem(title: "\(glyph)  \(account.name)\t\(balance)", action: nil, keyEquivalent: "")
         head.isEnabled = true
-                // Detail submenu.
+
         let detail = NSMenu()
         detail.autoenablesItems = false
-        detail.minimumWidth = 280
-        
-        // Add detail title
-        let detailTitle = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-        let detailTitleAttr = NSAttributedString(string: "\(account.name.uppercased()) DETAILS", attributes: [
-            .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
-            .foregroundColor: NSColor.secondaryLabelColor,
-            .kern: 0.5
-        ])
-        detailTitle.view = InfoMenuItemView(leftAttr: detailTitleAttr, height: 26)
-        detailTitle.isEnabled = true
-        detail.addItem(detailTitle)
-        
-        if case .error(let m) = st {
-            let item = NSMenuItem(title: "Error: \(m)", action: nil, keyEquivalent: "")
-            item.isEnabled = false
-            detail.addItem(item)
-        } else {
-            addDetail(detail, "Remaining:", fmt(remaining(for: info)), valueColor: .white, valueBold: true)
-            addDetail(detail, "Spent:",     fmt(info?.spend))
-            addDetail(detail, "Budget:",    info?.maxBudget == nil ? "unlimited" : fmt(info?.maxBudget))
-            if let max = info?.maxBudget, let spend = info?.spend, max > 0 {
-                let pct = spend / max * 100
-                addDetail(detail, "Used:", String(format: "%.1f%%", pct), valueColor: pct > 80 ? accentWarn : .labelColor, valueBold: pct > 80)
+
+        if let err = err {
+            addItemToMenu(detail, "Error: \(err.errorDescription ?? "unknown")")
+        } else if let quota = quota {
+            // Key name + active status
+            if let name = quota.virtualKeyName {
+                addItemToMenu(detail, "Key: \(name)")
             }
-            addDetail(detail, "Key Alias:", info?.keyAlias ?? "—", isMono: true)
+            if let active = quota.isActive {
+                addItemToMenu(detail, "Status: \(active ? "● Active" : "○ Inactive")")
+            }
+            detail.addItem(.separator())
+
+            // Budgets
+            let budgets = quota.budgets ?? []
+            if budgets.isEmpty {
+                addItemToMenu(detail, "Budget: no spend budget (unlimited)")
+            } else {
+                let label = budgets.count > 1 ? "Budgets" : "Budget"
+                addSectionTitle(detail, label)
+                for (i, b) in budgets.enumerated() {
+                    let title = budgets.count > 1 ? "Budget \(i + 1)" : nil
+                    addBudgetBlock(detail, b, title: title)
+                    if i < budgets.count - 1 { detail.addItem(.separator()) }
+                }
+            }
+
+            // Per-provider breakdown
+            if let card = providerBreakdown(quota) {
+                detail.addItem(.separator())
+                addSectionTitle(detail, "By provider")
+                for line in card { addItemToMenu(detail, line) }
+            }
+
+            // Rate limits
+            if let rl = quota.rateLimit, !rl.isEmpty {
+                detail.addItem(.separator())
+                addSectionTitle(detail, "Rate limits")
+                if let m = rl.tokenMax {
+                    let pct = m > 0 ? (rl.tokenCurrent ?? 0) / m * 100 : 0
+                    addItemToMenu(detail, "Tokens: \(fmtInt(Int(rl.tokenCurrent ?? 0))) / \(fmtInt(Int(m))) (\(String(format: "%.0f", pct))%) \(fmtDuration(rl.tokenReset))")
+                }
+                if let m = rl.requestMax {
+                    let pct = m > 0 ? (rl.requestCurrent ?? 0) / m * 100 : 0
+                    addItemToMenu(detail, "Requests: \(fmtInt(Int(rl.requestCurrent ?? 0))) / \(fmtInt(Int(m))) (\(String(format: "%.0f", pct))%) \(fmtDuration(rl.requestReset))")
+                }
+            }
+
+            // Provider access
+            if let pcs = quota.providerConfigs, !pcs.isEmpty {
+                detail.addItem(.separator())
+                addSectionTitle(detail, "Provider access")
+                for pc in pcs {
+                    let allowed = (pc.allowedModels ?? []).filter { $0 != "*" }
+                    let allowedStr = allowed.isEmpty ? "all models" : allowed.joined(separator: ", ")
+                    let blocked = (pc.blacklistedModels ?? []).filter { !$0.isEmpty }
+                    let blockedStr = blocked.isEmpty ? "" : "  · blocked: \(blocked.joined(separator: ", "))"
+                    addItemToMenu(detail, "\(pc.provider ?? "—"): \(allowedStr)\(blockedStr)")
+                }
+            }
+
+            // Per-model configs
+            if let mcs = quota.modelConfigs, !mcs.isEmpty {
+                detail.addItem(.separator())
+                addSectionTitle(detail, "Per-model limits")
+                for mc in mcs {
+                    let title = (mc.modelName ?? "—") + (mc.provider.map { "  ·  \($0)" } ?? "")
+                    addItemToMenu(detail, title)
+                    if let budgets = mc.budgets {
+                        for b in budgets {
+                            let used = b.currentUsage ?? 0
+                            let limit = b.effectiveLimit
+                            let pct = limit > 0 ? used / limit * 100 : 0
+                            addItemToMenu(detail, "  budget: \(fmtMoney(used)) / \(fmtMoney(limit)) (\(String(format: "%.1f", pct))%) \(fmtDuration(b.resetDuration))")
+                        }
+                    }
+                    if let rl = mc.rateLimit, !rl.isEmpty {
+                        if let m = rl.tokenMax {
+                            addItemToMenu(detail, "  tokens: \(fmtInt(Int(rl.tokenCurrent ?? 0))) / \(fmtInt(Int(m)))")
+                        }
+                        if let m = rl.requestMax {
+                            addItemToMenu(detail, "  requests: \(fmtInt(Int(rl.requestCurrent ?? 0))) / \(fmtInt(Int(m)))")
+                        }
+                    }
+                }
+            }
         }
+
         detail.addItem(.separator())
-        let editItem = NSMenuItem(title: "Edit Settings…", action: #selector(onEdit), keyEquivalent: "")
-        editItem.target = self
-        editItem.representedObject = account.id
-        editItem.image = symbolImage("pencil", description: "Edit account")
+        let editItem = NSMenuItem(title: "Edit…", action: #selector(onEdit), keyEquivalent: "")
+        editItem.target = self; editItem.representedObject = account.id
+        let removeItem = NSMenuItem(title: "Remove", action: #selector(onRemove), keyEquivalent: "")
+        removeItem.target = self; removeItem.representedObject = account.id
         detail.addItem(editItem)
-        
-        let removeItem = NSMenuItem(title: "Remove Account", action: #selector(onRemove), keyEquivalent: "")
-        removeItem.target = self
-        removeItem.representedObject = account.id
-        removeItem.image = symbolImage("trash", description: "Remove account", color: accentDanger)
-        let removeAttr = NSAttributedString(string: "Remove Account", attributes: [.foregroundColor: accentDanger])
-        removeItem.attributedTitle = removeAttr
         detail.addItem(removeItem)
- 
+
         head.submenu = detail
         return head
     }
- 
-    private func addDetail(_ menu: NSMenu, _ label: String, _ value: String, valueColor: NSColor = .secondaryLabelColor, valueBold: Bool = false, isMono: Bool = false) {
-        let leftAttr = NSAttributedString(string: label, attributes: [
-            .font: NSFont.systemFont(ofSize: 13, weight: .regular),
-            .foregroundColor: NSColor.secondaryLabelColor
-        ])
-        
-        let valFont = isMono ? NSFont.monospacedSystemFont(ofSize: 11, weight: .regular) 
-                             : NSFont.systemFont(ofSize: 13, weight: valueBold ? .semibold : .regular)
-        let rightAttr = NSAttributedString(string: value, attributes: [
-            .font: valFont,
-            .foregroundColor: valueColor
-        ])
-        
-        let item = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-        item.view = InfoMenuItemView(leftAttr: leftAttr, rightAttr: rightAttr, rightInset: 10, topInset: 5, bottomInset: 5, height: 25)
-        item.isEnabled = true
+
+    private func addSectionTitle(_ menu: NSMenu, _ title: String) {
+        let item = NSMenuItem(title: title.uppercased(), action: nil, keyEquivalent: "")
+        item.isEnabled = false
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+            .foregroundColor: NSColor.secondaryLabelColor,
+        ]
+        item.attributedTitle = NSAttributedString(string: title.uppercased(), attributes: attrs)
         menu.addItem(item)
+    }
+
+    private func addItemToMenu(_ menu: NSMenu, _ title: String) {
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.isEnabled = false
+        menu.addItem(item)
+    }
+
+    private func addBudgetBlock(_ menu: NSMenu, _ b: Budget, title: String?) {
+        let limit = b.effectiveLimit
+        let used = b.currentUsage ?? 0
+        let pct = limit > 0 ? used / limit * 100 : 0
+        let st = statusFor(pct: pct)
+        let reset = nextReset(lastReset: b.lastReset, code: b.resetDuration)
+
+        if let title = title {
+            addItemToMenu(menu, title)
+        }
+        addItemToMenu(menu, "\(st.glyph) \(fmtMoney(used)) of \(fmtMoney(limit)) \(fmtDuration(b.resetDuration))")
+        addItemToMenu(menu, "  remaining: \(fmtMoney(max(0, limit - used)))  ·  \(String(format: "%.1f", pct))% used")
+        if let reset = reset {
+            addItemToMenu(menu, "  resets: \(fmtDate(reset))")
+        }
+        if b.overrideActive {
+            let cycles = b.overrideCyclesRemaining.map { " (\($0) cycle\($0 > 1 ? "s" : "") left)" } ?? ""
+            addItemToMenu(menu, "  includes \(fmtMoney(b.overrideAmount)) override\(cycles)")
+        }
+
+        // per-model spend table
+        let models = (b.perModelUsage ?? []).sorted { ($0.totalCost ?? 0) > ($1.totalCost ?? 0) }
+        if !models.isEmpty {
+            for m in models {
+                let parts: [String] = [
+                    "    \(m.model ?? "—")",
+                    m.provider ?? "all",
+                    "\(fmtInt(m.totalRequests)) req",
+                    fmtMoney(m.totalCost),
+                ]
+                addItemToMenu(menu, parts.joined(separator: "  ·  "))
+            }
+        }
+    }
+
+    /// Per-provider rows: provider budget (if any) merged with actual per-provider
+    /// spend from the main budgets' per_model_usage.
+    private func providerBreakdown(_ quota: QuotaResponse) -> [String]? {
+        var rows: [String: (budget: Budget?, logSpend: Double)] = [:]
+        for pc in quota.providerConfigs ?? [] {
+            let b = (pc.budgets ?? [])?.first
+            rows[pc.provider ?? "—"] = (budget: b, logSpend: 0)
+        }
+        for b in quota.budgets ?? [] {
+            for m in b.perModelUsage ?? [] {
+                guard let p = m.provider else { continue }
+                if rows[p] == nil { rows[p] = (budget: nil, logSpend: 0) }
+                rows[p]?.logSpend += m.totalCost ?? 0
+            }
+        }
+        guard !rows.isEmpty else { return nil }
+
+        return rows.sorted { a, z in
+            let spendA = a.value.budget?.currentUsage ?? a.value.logSpend
+            let spendZ = z.value.budget?.currentUsage ?? z.value.logSpend
+            return spendZ > spendA
+        }.map { (provider, r) in
+            if let b = r.budget {
+                let used = b.currentUsage ?? 0
+                let limit = b.effectiveLimit
+                let pct = limit > 0 ? used / limit * 100 : 0
+                return "\(provider): \(fmtMoney(used)) / \(fmtMoney(limit)) (\(String(format: "%.0f", pct))%)"
+            } else {
+                return "\(provider): \(fmtMoney(r.logSpend)) spent this cycle"
+            }
+        }
     }
 
     private func renderStatusTitle() {
         if settings.accounts.isEmpty {
-            statusItem.button?.title = ""
-            statusItem.button?.image = symbolImage("key.fill", description: "Arise Credit")
+            statusItem.button?.title = "🔑"
             return
         }
-        var totalRem: Double = 0
-        var hasRem = false
-        var errors = 0
+        var totalUsed: Double = 0, totalLimit: Double = 0
+        var hasBudget = false, errors = 0
         for account in settings.accounts {
             switch results[account.id] {
             case .none: break
             case .failure: errors += 1
-            case .success(let info):
-                if let rem = remaining(for: info) { totalRem += rem; hasRem = true }
+            case .success(let q):
+                for b in q.budgets ?? [] {
+                    totalUsed += b.currentUsage ?? 0
+                    totalLimit += b.effectiveLimit
+                    if b.effectiveLimit > 0 { hasBudget = true }
+                }
             }
         }
-        if hasRem {
-            statusItem.button?.image = nil
-            statusItem.button?.title = fmt(totalRem) + (errors > 0 ? " ⚠️" : "")
+        if hasBudget {
+            let rem = max(0, totalLimit - totalUsed)
+            statusItem.button?.title = fmtMoney(rem) + (errors > 0 ? " ⚠️" : "")
         } else if errors > 0 {
-            statusItem.button?.title = ""
-            statusItem.button?.image = symbolImage("exclamationmark.triangle.fill", description: "Account error")
+            statusItem.button?.title = "⚠️"
         } else {
-            statusItem.button?.title = ""
-            statusItem.button?.image = symbolImage("hourglass", description: "Loading")
+            statusItem.button?.title = "…"
         }
-    }
-
-    // MARK: - Pulse animation for "Updated" text
-    func menuWillOpen(_ menu: NSMenu) {
-        pulseAlpha = 1.0
-        pulseDirection = -1
-        pulseTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
-            self?.animatePulse()
-        }
-    }
-
-    func menuDidClose(_ menu: NSMenu) {
-        pulseTimer?.invalidate()
-        pulseTimer = nil
-    }
-
-    private func animatePulse() {
-        pulseAlpha += pulseDirection * 0.025
-        if pulseAlpha <= 0.35 { pulseAlpha = 0.35; pulseDirection = 1 }
-        if pulseAlpha >= 1.0  { pulseAlpha = 1.0;  pulseDirection = -1 }
-
-        let updatedStr = getUpdatedTimeText()
-        headerTimeText = updatedStr
-
-        guard let item = headerValueItem, let view = item.view as? InfoMenuItemView else { return }
-        
-        let rightAttr = NSAttributedString(string: updatedStr, attributes: [
-            .font: NSFont.systemFont(ofSize: 11, weight: .regular),
-            .foregroundColor: NSColor.secondaryLabelColor.withAlphaComponent(pulseAlpha)
-        ])
-        view.updateRightString(rightAttr)
     }
 }
 
 // MARK: - Account editor (native sheet)
 
-final class AccountEditor: NSObject, NSTextFieldDelegate, NSWindowDelegate {
-    enum Mode {
-        case add
-        case edit(Account)
-    }
+final class AccountEditor: NSObject, NSWindowDelegate {
+    enum Mode { case add; case edit(Account) }
 
     private let window: NSWindow
     private let nameField = NSTextField()
@@ -684,16 +814,15 @@ final class AccountEditor: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     private let keyField = NSSecureTextField()
     private let mode: Mode
     private let completion: (Result?) -> Void
-    private var didComplete = false
 
     struct Result { let name, baseURL, apiKey: String }
+    private static var assocKey: UInt8 = 0
 
     private init(mode: Mode, completion: @escaping (Result?) -> Void) {
         self.mode = mode
         self.completion = completion
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 200),
-                          styleMask: [.titled, .closable],
-                          backing: .buffered, defer: false)
+                          styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.center()
         super.init()
         window.delegate = self
@@ -702,22 +831,19 @@ final class AccountEditor: NSObject, NSTextFieldDelegate, NSWindowDelegate {
 
     static func present(mode: Mode, completion: @escaping (Result?) -> Void) {
         let editor = AccountEditor(mode: mode, completion: completion)
-        // Keep alive until the sheet closes.
         editor.window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         objc_setAssociatedObject(editor.window, &assocKey, editor, .OBJC_ASSOCIATION_RETAIN)
     }
-
-    private static var assocKey: UInt8 = 0
 
     private func build() {
         let content = NSView(frame: window.contentView!.bounds)
         content.autoresizingMask = [.width, .height]
         window.contentView = content
 
-        let (initialName, initialURL, keyPlaceholder, title) : (String, String, String, String) = {
+        let (initialName, initialURL, keyPlaceholder, title): (String, String, String, String) = {
             switch mode {
-            case .add: return ("", defaultBaseURL, "Bearer token", "Add account")
+            case .add: return ("", defaultBaseURL, "sk-bf-…", "Add account")
             case .edit(let a): return (a.name, a.baseURL, "leave blank to keep current", "Edit account")
             }
         }()
@@ -732,12 +858,11 @@ final class AccountEditor: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         let stack = NSStackView(views: [
             labeledRow("Name", nameField),
             labeledRow("Gateway URL", urlField),
-            labeledRow("API key", keyField),
+            labeledRow("Virtual key", keyField),
         ])
         stack.orientation = .vertical
         stack.spacing = 14
         stack.alignment = .leading
-        stack.distribution = .fill
         stack.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(stack)
 
@@ -771,16 +896,12 @@ final class AccountEditor: NSObject, NSTextFieldDelegate, NSWindowDelegate {
 
     private func saveButton() -> NSButton {
         let b = NSButton(title: "Save", target: self, action: #selector(save))
-        b.keyEquivalent = "\r"
-        b.bezelStyle = .rounded
-        if #available(macOS 10.14, *) { b.controlSize = .large }
+        b.keyEquivalent = "\r"; b.bezelStyle = .rounded
         return b
     }
     private func cancelButton() -> NSButton {
         let b = NSButton(title: "Cancel", target: self, action: #selector(cancel))
-        b.keyEquivalent = "\u{1b}"
-        b.bezelStyle = .rounded
-        if #available(macOS 10.14, *) { b.controlSize = .large }
+        b.keyEquivalent = "\u{1b}"; b.bezelStyle = .rounded
         return b
     }
 
@@ -791,32 +912,17 @@ final class AccountEditor: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         let finalName = name.isEmpty ? "Account" : name
         let finalURL = url.isEmpty ? defaultBaseURL : url
         if case .add = mode, key.trimmingCharacters(in: .whitespaces).isEmpty {
-            flash(keyField)
-            return
+            flash(keyField); return
         }
-        let result = Result(name: finalName, baseURL: finalURL, apiKey: key)
-        finish(result)
+        finish(Result(name: finalName, baseURL: finalURL, apiKey: key))
     }
     @objc private func cancel() { finish(nil) }
 
     private func finish(_ result: Result?) {
-        complete(result, closeWindow: true)
-    }
-
-    func windowWillClose(_ notification: Notification) {
-        complete(nil, closeWindow: false)
-    }
-
-    private func complete(_ result: Result?, closeWindow: Bool) {
-        guard !didComplete else { return }
-        didComplete = true
         completion(result)
-        window.sheetParent?.endSheet(window)
+        window.close()
         objc_setAssociatedObject(window, &AccountEditor.assocKey, nil, .OBJC_ASSOCIATION_RETAIN)
-        if closeWindow {
-            window.delegate = nil
-            window.close()
-        }
+        NSApp.hide(nil)
     }
 
     private func flash(_ field: NSTextField) {
@@ -836,7 +942,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var timer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // One immediate refresh + a repeating timer.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
             self?.checker.refreshAll()
         }
@@ -850,247 +955,5 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
-app.setActivationPolicy(.accessory) // no dock icon, menu bar only
+app.setActivationPolicy(.accessory)
 app.run()
-
-// MARK: - Custom non-selectable, non-dimmed Info Menu Item View
-final class InfoMenuItemView: NSView {
-    private let leftField = NSTextField()
-    private let rightField = NSTextField()
-    private let leftInset: CGFloat
-    private let rightInset: CGFloat
-    
-    init(leftAttr: NSAttributedString, rightAttr: NSAttributedString = NSAttributedString(), leftInset: CGFloat = 20, rightInset: CGFloat = 20, topInset: CGFloat = 4, bottomInset: CGFloat = 4, height: CGFloat = 22) {
-        self.leftInset = leftInset
-        self.rightInset = rightInset
-        super.init(frame: NSRect(x: 0, y: 0, width: 280, height: height))
-        
-        for f in [leftField, rightField] {
-            f.isEditable = false
-            f.isSelectable = false
-            f.isBordered = false
-            f.drawsBackground = false
-            f.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(f)
-        }
-        
-        leftField.alignment = .left
-        rightField.alignment = .right
-        
-        leftField.attributedStringValue = leftAttr
-        rightField.attributedStringValue = rightAttr
-        
-        // Prevent overlapping: rightField has compression resistance
-        rightField.setContentCompressionResistancePriority(.required, for: .horizontal)
-        leftField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        
-        NSLayoutConstraint.activate([
-            leftField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: leftInset),
-            leftField.topAnchor.constraint(equalTo: topAnchor, constant: topInset),
-            leftField.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -bottomInset),
-            
-            rightField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -rightInset),
-            rightField.topAnchor.constraint(equalTo: topAnchor, constant: topInset),
-            rightField.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -bottomInset),
-            
-            leftField.trailingAnchor.constraint(lessThanOrEqualTo: rightField.leadingAnchor, constant: -8)
-        ])
-    }
-    
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-    
-    func updateRightString(_ attr: NSAttributedString) {
-        rightField.attributedStringValue = attr
-    }
-}
-
-// MARK: - Custom interactive, non-dimmed Account Menu Item View
-final class AccountMenuItemView: NSView {
-    private let statusDotView = NSImageView()
-    private let nameField = NSTextField()
-    private let balanceField = NSTextField()
-    private let arrowView = NSImageView()
-    
-    private let name: String
-    private let balance: String
-    private let balanceColor: NSColor
-    
-    init(name: String, balance: String, balanceColor: NSColor, dotImage: NSImage?) {
-        self.name = name
-        self.balance = balance
-        self.balanceColor = balanceColor
-        super.init(frame: NSRect(x: 0, y: 0, width: 280, height: 26))
-        
-        statusDotView.image = dotImage
-        statusDotView.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(statusDotView)
-        
-        for f in [nameField, balanceField] {
-            f.isEditable = false
-            f.isSelectable = false
-            f.isBordered = false
-            f.drawsBackground = false
-            f.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(f)
-        }
-        
-        nameField.alignment = .left
-        balanceField.alignment = .right
-        
-        if #available(macOS 11.0, *) {
-            arrowView.image = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: "")
-        }
-        arrowView.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(arrowView)
-        
-        NSLayoutConstraint.activate([
-            statusDotView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
-            statusDotView.centerYAnchor.constraint(equalTo: centerYAnchor),
-            statusDotView.widthAnchor.constraint(equalToConstant: 10),
-            statusDotView.heightAnchor.constraint(equalToConstant: 10),
-            
-            nameField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 38),
-            nameField.centerYAnchor.constraint(equalTo: centerYAnchor),
-            
-            arrowView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-            arrowView.centerYAnchor.constraint(equalTo: centerYAnchor),
-            arrowView.widthAnchor.constraint(equalToConstant: 8),
-            arrowView.heightAnchor.constraint(equalToConstant: 12),
-            
-            balanceField.trailingAnchor.constraint(equalTo: arrowView.leadingAnchor, constant: -4),
-            balanceField.centerYAnchor.constraint(equalTo: centerYAnchor),
-            balanceField.leadingAnchor.constraint(greaterThanOrEqualTo: nameField.trailingAnchor, constant: 8)
-        ])
-        
-        updateColors()
-    }
-    
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-    
-    private func updateColors() {
-        let isHi = enclosingMenuItem?.isHighlighted ?? false
-        
-        nameField.attributedStringValue = NSAttributedString(string: name, attributes: [
-            .font: NSFont.systemFont(ofSize: 13, weight: .medium),
-            .foregroundColor: isHi ? NSColor.white : NSColor.white
-        ])
-        
-        balanceField.attributedStringValue = NSAttributedString(string: balance, attributes: [
-            .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
-            .foregroundColor: isHi ? NSColor.white : balanceColor
-        ])
-        
-        if #available(macOS 10.14, *) {
-            arrowView.contentTintColor = NSColor.white
-        }
-    }
-    
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        if let menuItem = enclosingMenuItem, menuItem.isHighlighted {
-            if #available(macOS 10.14, *) {
-                NSColor.selectedContentBackgroundColor.set()
-            } else {
-                NSColor.selectedMenuItemColor.set()
-            }
-            bounds.fill()
-        }
-        updateColors()
-    }
-}
-
-// MARK: - Custom interactive Action Menu Item View (with bright white shortcut)
-final class ActionMenuItemView: NSView {
-    private let iconView = NSImageView()
-    private let nameField = NSTextField()
-    private let shortcutField = NSTextField()
-    
-    private let name: String
-    private let shortcut: String
-    
-    init(name: String, shortcut: String, icon: NSImage?) {
-        self.name = name
-        self.shortcut = shortcut
-        super.init(frame: NSRect(x: 0, y: 0, width: 280, height: 26))
-        
-        iconView.image = icon
-        iconView.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(iconView)
-        
-        for f in [nameField, shortcutField] {
-            f.isEditable = false
-            f.isSelectable = false
-            f.isBordered = false
-            f.drawsBackground = false
-            f.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(f)
-        }
-        
-        nameField.alignment = .left
-        shortcutField.alignment = .right
-        
-        NSLayoutConstraint.activate([
-            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
-            iconView.widthAnchor.constraint(equalToConstant: 14),
-            iconView.heightAnchor.constraint(equalToConstant: 14),
-            
-            nameField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 38),
-            nameField.centerYAnchor.constraint(equalTo: centerYAnchor),
-            
-            shortcutField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-            shortcutField.centerYAnchor.constraint(equalTo: centerYAnchor),
-            shortcutField.leadingAnchor.constraint(greaterThanOrEqualTo: nameField.trailingAnchor, constant: 8)
-        ])
-        
-        updateColors()
-    }
-    
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-    
-    private func updateColors() {
-        let isHi = enclosingMenuItem?.isHighlighted ?? false
-        
-        nameField.attributedStringValue = NSAttributedString(string: name, attributes: [
-            .font: NSFont.systemFont(ofSize: 13, weight: .regular),
-            .foregroundColor: isHi ? NSColor.white : NSColor.white
-        ])
-        
-        shortcutField.attributedStringValue = NSAttributedString(string: shortcut, attributes: [
-            .font: NSFont.systemFont(ofSize: 12, weight: .regular),
-            .foregroundColor: isHi ? NSColor.white : NSColor.white
-        ])
-        
-        if #available(macOS 10.14, *) {
-            iconView.contentTintColor = isHi ? NSColor.white : NSColor.labelColor
-        }
-    }
-    
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        if let menuItem = enclosingMenuItem, menuItem.isHighlighted {
-            if #available(macOS 10.14, *) {
-                NSColor.selectedContentBackgroundColor.set()
-            } else {
-                NSColor.selectedMenuItemColor.set()
-            }
-            bounds.fill()
-        }
-        updateColors()
-    }
-    
-    override func mouseUp(with event: NSEvent) {
-        super.mouseUp(with: event)
-        guard let menuItem = enclosingMenuItem, let menu = menuItem.menu else { return }
-        menu.cancelTracking()
-        if let action = menuItem.action {
-            NSApp.sendAction(action, to: menuItem.target, from: menuItem)
-        }
-    }
-}
