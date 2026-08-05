@@ -9,11 +9,15 @@ BUILD_DIR=".build"
 APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
 
 echo "▸ Compiling Swift…"
+SOURCE_FILES=()
+while IFS= read -r source_file; do
+    SOURCE_FILES+=("$source_file")
+done < <(find Sources/AriseCreditChecker -type f -name '*.swift' -print | sort)
 xcrun swiftc \
     -O \
     -target arm64-apple-macos12 \
     -sdk "$(xcrun --show-sdk-path)" \
-    Sources/AriseCreditChecker/main.swift \
+    "${SOURCE_FILES[@]}" \
     -o "$BUILD_DIR/$EXEC_NAME"
 
 echo "▸ Assembling .app bundle…"

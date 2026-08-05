@@ -1,18 +1,19 @@
 # Arise Credit Checker
 
-A minimal, **native macOS menu bar app** — written in Swift / AppKit, with zero
-runtime dependencies and no Python. Click the menu-bar total and a native
-dropdown shows the remaining credit on every Arise (LiteLLM) API key you add.
+A minimal, **native macOS menu bar app** — written in Swift, AppKit, and SwiftUI,
+with zero runtime dependencies and no Python. Click the menu-bar total and a
+compact dark popover shows the remaining credit on every Arise (LiteLLM) API
+key you add.
 
 It polls each account's gateway:
 
 ```
-GET <base_url>/key/info
+GET <base_url>/api/governance/virtual-keys/quota
 Authorization: Bearer <your-key>
 ```
 
-…and computes **remaining = `max_budget − spend`** (USD). Keys with no budget
-cap show total `spend` instead.
+…and computes **remaining = effective budget − current usage** (USD). Keys with
+no budget cap show their uncapped usage state instead.
 
 ---
 
@@ -69,21 +70,33 @@ open ".build/Arise Credit.app"
 
 Requires Xcode Command Line Tools (`xcode-select --install`).
 
+Run the model verification checks with:
+
+```bash
+./test.sh
+```
+
 ---
 
 ## Features
 
-- **Native menu bar dropdown** — one click, everything inline. No separate window.
-- **Multiple accounts** — each key gets its own row with status + balance, and
-  a detail submenu (remaining / spent / budget / % used / alias / models).
-- **Status dots** — 🟢 healthy · 🟡 near limit (≥70%) · 🔴 critical (≥90%) · 🔵 uncapped · ⚠️ error.
+- **Native SwiftUI popover** — one click opens Overview, Accounts, and Activity.
+- **Multiple accounts** — each key gets a status row and expandable details for
+  budgets, providers, rate limits, models, and the existing edit/remove actions.
+- **Status-aware dashboard** — healthy, warning, critical, uncapped, loading,
+  and error states are described with text and semantic color.
+- **Session activity** — refreshes and account changes are visible without
+  introducing new history persistence.
+- **Persistent actions** — Add Account, Refresh, Settings, and Quit stay
+  reachable at the bottom of the popover.
 - **Native Add/Edit windows** — real `NSTextField` + `NSSecureTextField`, not text prompts.
 - **Keyboard shortcuts** — ⌘N add account · ⌘R refresh · ⌘Q quit.
 - **Auto-refresh** every 5 minutes.
-- **Robust parser** — handles every LiteLLM response envelope (`key_info.token`,
-  `info.token`, root) and pulls `max_budget` from the top level or
-  `litellm_budget_table`. Dumps the raw response to disk for debugging.
-- **Tiny** — ~230 KB arm64 binary, no Python, no Electron, no webview.
+- **Defensive parser** — reports HTTP, HTML, empty-body, and JSON decoding
+  failures clearly, preserves ISO-8601 reset dates, and dumps the raw response
+  to disk for debugging.
+- **Native and dependency-free** — no Python, Electron, webview, or third-party
+  runtime package.
 
 ---
 
@@ -92,8 +105,8 @@ Requires Xcode Command Line Tools (`xcode-select --install`).
 - macOS 12.0+
 - (Building from source only) Xcode Command Line Tools (`xcode-select --install`)
 
-Once installed by any method above, a 🔑 icon appears in the menu bar. Click it →
-**Add account… (⌘N)** → paste your key.
+Once installed by any method above, a key icon and current total appear in the
+menu bar. Click it → **Add Account… (⌘N)** → paste your key.
 
 ---
 
@@ -103,14 +116,15 @@ Maintainers cut a release with:
 
 ```bash
 # 1. bump version
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 1.1.0" Info.plist
+VERSION="1.1.1"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" Info.plist
 
 # 2. build universal .zip + .dmg + sha256sums into dist/
-./build-release.sh 1.1.0
+./build-release.sh "$VERSION"
 
 # 3. publish (uploads assets, creates tag)
-gh release create v1.1.0 dist/*.zip dist/*.dmg dist/sha256sums.txt \
-    --title v1.1.0 --notes "..."
+gh release create "v$VERSION" dist/*.zip dist/*.dmg dist/sha256sums.txt \
+    --title "v$VERSION" --notes "..."
 
 # 4. update the Homebrew cask at misternay/homebrew-tap:
 #    bump version + replace sha256 with the new zip's checksum
@@ -122,30 +136,10 @@ gh release create v1.1.0 dist/*.zip dist/*.dmg dist/sha256sums.txt \
 
 ![Arise Credit Checker Preview](preview/preview.png)
 
-```
-🔑                            ← menu bar (🔑 until you add a key)
- ┌──────────────────────────────────────────┐
- │ $129.66 remaining · 1 uncapped · 12:07   │  ← header line
- ├──────────────────────────────────────────┤
- │ Accounts                           ▸      │
- │                                           │
- │  Add account…             ⌘N             │
- │  Refresh now              ⌘R             │
- │  ─────────────────                        │
- │  Quit Arise Credit        ⌘Q             │
- └──────────────────────────────────────────┘
-```
-
-`Accounts ▸` opens a submenu with one row per key:
-
-```
- 🟢  Work-Prod        $87.66   ▸
- 🟡  Personal         $42.00   ▸
- 🔵  Uncapped   $5.20 spent   ▸
-```
-
-Each row leads to detail (remaining / spent / budget / % used / alias / models)
-plus **Edit…** and **Remove**.
+The redesigned popover keeps the dense dark hierarchy of CodexBar while keeping
+Arise-specific information in three sections. Overview summarizes total credit,
+account health, and current model spend; Accounts expands every API response;
+Activity records this session's refresh and account events.
 
 ---
 
@@ -170,22 +164,29 @@ The build produces a real `.app` bundle, so:
 
 ```
 .
-├── Sources/AriseCreditChecker/main.swift   # the whole app: models, polling, UI
+├── Sources/AriseCreditChecker/main.swift   # AppKit lifecycle and menu-bar entry point
+├── Sources/AriseCreditChecker/CreditDashboardModel.swift
+├── Sources/AriseCreditChecker/CreditService.swift
+├── Sources/AriseCreditChecker/Views/       # SwiftUI popover and reusable components
+├── Tests/ModelChecks.swift                  # capped, uncapped, and failure-state checks
 ├── Info.plist                              # bundle metadata; LSUIElement=true (no Dock icon)
 ├── build.sh                                # compiles to .build/Arise Credit.app
+├── test.sh                                 # compiles and runs model checks
 └── README.md
 ```
 
-The entire application is a single Swift file — no packages, no SPM manifest,
-no dependencies beyond the macOS SDK.
+The application remains dependency-free and uses only the macOS SDK; the source
+is split by responsibility so the presentation shell can evolve without
+changing API or persistence behavior.
 
 ## Customising
 
-| What                | Where in `main.swift`                  |
+| What                | Where                                  |
 |---------------------|----------------------------------------|
-| Default gateway URL | `defaultBaseURL`                       |
-| Poll interval       | `pollInterval` (seconds; default 300)  |
-| Status glyphs       | `glyph(for:)`                          |
+| Default gateway URL | `Sources/AriseCreditChecker/AppConfiguration.swift` |
+| Poll interval       | `AppConfiguration.pollInterval` (default 300 seconds) |
+| API and parsing     | `Sources/AriseCreditChecker/CreditService.swift` |
+| Dashboard totals    | `Sources/AriseCreditChecker/CreditDashboardModel.swift` |
 
 ## License
 

@@ -27,8 +27,12 @@ mkdir -p "$DIST"
 echo "▸ Compiling universal Swift binary (arm64 + x86_64)…"
 # Swift can't emit a universal binary in one shot, so compile each slice
 # and fuse them with lipo.
-xcrun swiftc -O -target arm64-apple-macos12   -sdk "$SDK" Sources/AriseCreditChecker/main.swift -o "$DIST/$EXEC_NAME.arm64"
-xcrun swiftc -O -target x86_64-apple-macos12  -sdk "$SDK" Sources/AriseCreditChecker/main.swift -o "$DIST/$EXEC_NAME.x86_64"
+SOURCE_FILES=()
+while IFS= read -r source_file; do
+    SOURCE_FILES+=("$source_file")
+done < <(find Sources/AriseCreditChecker -type f -name '*.swift' -print | sort)
+xcrun swiftc -O -target arm64-apple-macos12   -sdk "$SDK" "${SOURCE_FILES[@]}" -o "$DIST/$EXEC_NAME.arm64"
+xcrun swiftc -O -target x86_64-apple-macos12  -sdk "$SDK" "${SOURCE_FILES[@]}" -o "$DIST/$EXEC_NAME.x86_64"
 lipo -create -output "$DIST/$EXEC_NAME" "$DIST/$EXEC_NAME.arm64" "$DIST/$EXEC_NAME.x86_64"
 rm -f "$DIST/$EXEC_NAME.arm64" "$DIST/$EXEC_NAME.x86_64"
 echo "  $(lipo -archs "$DIST/$EXEC_NAME") binary built"
@@ -42,8 +46,8 @@ cp Info.plist "$APP_BUNDLE/Contents/Info.plist"
 cp AppIcon.icns "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 rm -f "$DIST/$EXEC_NAME"
 
-# Stamp the version into the bundle.
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" "$APP_BUNDLE/Contents/Info.plist" 2>/dev/null || true
+# Stamp the marketing version while preserving the numeric build number from Info.plist.
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP_BUNDLE/Contents/Info.plist"
 
 echo "▸ Ad-hoc signing the bundle…"
 # Sign with a stable identifier taken from Info.plist (dev.arisetech.arisecredit).
