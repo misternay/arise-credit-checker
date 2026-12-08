@@ -144,8 +144,9 @@ gh release create "v$VERSION" dist/*.zip dist/*.dmg dist/sha256sums.txt \
 
 The redesigned popover keeps the dense dark hierarchy of CodexBar while keeping
 Arise-specific information in three sections. Overview summarizes total credit,
-account health, and current model spend; Accounts expands every API response;
-Activity records this session's refresh and account events.
+the DashScope and Huawei provider budgets, account health, skill usage, and
+spend by model; Accounts expands every API response; Activity records this
+session's refresh and account events. (Screenshot uses demo data.)
 
 ---
 
