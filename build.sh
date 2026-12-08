@@ -8,6 +8,8 @@ EXEC_NAME="AriseCreditChecker"
 BUILD_DIR=".build"
 APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
 
+mkdir -p "$BUILD_DIR"
+
 echo "▸ Compiling Swift…"
 SOURCE_FILES=()
 while IFS= read -r source_file; do
