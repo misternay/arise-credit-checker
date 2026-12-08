@@ -41,6 +41,8 @@ struct AccountsView: View {
                                 summary: model.accountSummary(for: account),
                                 quota: model.quota(for: account),
                                 error: model.error(for: account),
+                                skillUsage: model.skillUsage(for: account),
+                                skillUsageError: model.skillUsageError(for: account),
                                 isExpanded: expandedAccountID == account.id,
                                 onToggle: {
                                     expandedAccountID = expandedAccountID == account.id ? nil : account.id

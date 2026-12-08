@@ -16,6 +16,8 @@ xcrun swiftc \
     Sources/AriseCreditChecker/Formatting.swift \
     Sources/AriseCreditChecker/CreditService.swift \
     Sources/AriseCreditChecker/CreditDashboardModel.swift \
+    Sources/AriseCreditChecker/UsageBreakdown.swift \
+    Sources/AriseCreditChecker/SkillUsage.swift \
     Tests/ModelChecks.swift \
     -o "$TEST_BINARY"
 

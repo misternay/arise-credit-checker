@@ -159,6 +159,74 @@ struct AriseActionRow: View {
     }
 }
 
+extension AccountHealth {
+    var tint: Color {
+        switch self {
+        case .healthy: return AriseColors.green
+        case .warning: return AriseColors.amber
+        case .critical, .error: return AriseColors.red
+        case .unlimited: return AriseColors.blue
+        case .loading: return AriseColors.secondary
+        }
+    }
+}
+
+/// A thin bar for secondary rows: provider budgets and model shares.
+struct AriseMiniBar: View {
+    let value: Double
+    let tint: Color
+
+    var body: some View {
+        GeometryReader { proxy in
+            ZStack(alignment: .leading) {
+                Capsule().fill(AriseColors.track)
+                Capsule()
+                    .fill(tint)
+                    .frame(width: proxy.size.width * min(max(value, 0), 1))
+            }
+        }
+        .frame(height: 4)
+        .accessibilityHidden(true)
+    }
+}
+
+/// A bar split into coloured segments, for example input vs output cost.
+struct AriseSplitBar: View {
+    struct Segment: Identifiable {
+        let id: String
+        let value: Double
+        let tint: Color
+    }
+
+    let segments: [Segment]
+
+    var body: some View {
+        let visible = segments.filter { $0.value > 0 }
+        let total = visible.reduce(0) { $0 + $1.value }
+        GeometryReader { proxy in
+            let usable = max(0, proxy.size.width - 2 * CGFloat(max(visible.count - 1, 0)))
+            HStack(spacing: 2) {
+                ForEach(visible) { segment in
+                    Capsule()
+                        .fill(segment.tint)
+                        .frame(width: total > 0 ? usable * CGFloat(segment.value / total) : 0)
+                }
+            }
+        }
+        .frame(height: 6)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Bar colour for a usage percentage: cyan below 70%, amber from 70%, red
+/// from 90%, blue when there is no cap to measure against.
+func usageTint(_ percentage: Double?) -> Color {
+    guard let percentage else { return AriseColors.blue }
+    if percentage >= 90 { return AriseColors.red }
+    if percentage >= 70 { return AriseColors.amber }
+    return AriseColors.cyan
+}
+
 struct MetricCell: View {
     let label: String
     let value: String

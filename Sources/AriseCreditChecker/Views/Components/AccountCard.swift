@@ -11,12 +11,6 @@ private struct IdentifiedModelConfig: Identifiable {
     let config: ModelConfig
 }
 
-private struct ProviderRow: Identifiable {
-    let id: String
-    let provider: String
-    let detail: String
-}
-
 private struct ProviderAccessRow: Identifiable {
     let id: String
     let provider: String
@@ -28,6 +22,8 @@ struct AccountCard: View {
     let summary: AccountSummary
     let quota: QuotaResponse?
     let error: FetchError?
+    var skillUsage: SkillUsageSummary? = nil
+    var skillUsageError: FetchError? = nil
     let isExpanded: Bool
     let onToggle: () -> Void
     let onEdit: () -> Void
@@ -100,18 +96,37 @@ struct AccountCard: View {
     @ViewBuilder
     private var detail: some View {
         if let error {
-            detailError(error)
+            // Skill usage comes from a different endpoint, so it can still
+            // load when the quota call fails; the Overview counts it either way.
+            VStack(alignment: .leading, spacing: 14) {
+                detailError(error)
+                skillSection
+            }
         } else if let quota {
             VStack(alignment: .leading, spacing: 14) {
                 keyStatus(quota)
                 budgetSection(quota.budgets ?? [])
 
-                let providers = providerRows(quota)
-                if !providers.isEmpty {
-                    detailSection("By provider") {
-                        ForEach(providers) { row in
-                            detailLine(row.provider, row.detail)
+                let pools = makeProviderPools(for: quota, idPrefix: "\(account.id):")
+                if !pools.isEmpty {
+                    detailSection("Provider budgets") {
+                        VStack(spacing: 8) {
+                            ForEach(pools) { pool in
+                                ProviderPoolView(pool: pool, style: .inline)
+                            }
                         }
+                    }
+                }
+
+                skillSection
+
+                let usage = modelUsageDetails(primaryModelUsage(quota))
+                if !usage.isEmpty {
+                    detailSection("Usage by model") {
+                        ModelUsageList(items: usage,
+                                       totals: UsageTotals(usage),
+                                       maxItems: Int.max,
+                                       showsCard: false)
                     }
                 }
 
@@ -141,6 +156,21 @@ struct AccountCard: View {
                     .foregroundStyle(AriseColors.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder
+    private var skillSection: some View {
+        if let skillUsage {
+            detailSection("Skill usage") {
+                SkillUsageList(summary: skillUsage, maxItems: 10, showsCard: false)
+            }
+        } else if let skillUsageError {
+            detailSection("Skill usage") {
+                Text(skillUsageError.localizedDescription)
+                    .font(AriseTypography.caption)
+                    .foregroundStyle(AriseColors.tertiary)
+            }
         }
     }
 
@@ -231,28 +261,6 @@ struct AccountCard: View {
                 Text("Includes \(fmtMoney(budget.overrideAmount)) override\(cycles)")
                     .font(AriseTypography.caption2)
                     .foregroundStyle(AriseColors.blue)
-            }
-            let usages = identifiedUsages(budget.perModelUsage ?? [])
-            if !usages.isEmpty {
-                VStack(spacing: 4) {
-                    ForEach(usages) { usage in
-                        HStack(spacing: 5) {
-                            Text(usage.usage.model ?? "Unknown model")
-                                .lineLimit(1)
-                            if let provider = usage.usage.provider {
-                                Text("· \(provider)")
-                                    .foregroundStyle(AriseColors.tertiary)
-                                    .lineLimit(1)
-                            }
-                            Spacer(minLength: 2)
-                            Text("\(fmtInt(usage.usage.totalRequests)) req · \(fmtMoney(usage.usage.totalCost))")
-                                .monospacedDigit()
-                                .foregroundStyle(AriseColors.secondary)
-                        }
-                        .font(AriseTypography.caption2)
-                    }
-                }
-                .padding(.top, 2)
             }
         }
     }
@@ -377,16 +385,6 @@ struct AccountCard: View {
         }
     }
 
-    private func identifiedUsages(_ usages: [PerModelUsage]) -> [IdentifiedUsage] {
-        var occurrences: [String: Int] = [:]
-        return usages.map { usage in
-            let baseID = "\(usage.model ?? "unknown")-\(usage.provider ?? "all")"
-            let occurrence = occurrences[baseID, default: 0]
-            occurrences[baseID] = occurrence + 1
-            return IdentifiedUsage(id: "\(account.id)-usage-\(baseID)-\(occurrence)", usage: usage)
-        }.sorted { ($0.usage.totalCost ?? 0) > ($1.usage.totalCost ?? 0) }
-    }
-
     private func providerAccessRows(_ configs: [ProviderConfig]) -> [ProviderAccessRow] {
         var occurrences: [String: Int] = [:]
         return configs.map { config in
@@ -397,42 +395,12 @@ struct AccountCard: View {
             let allowedText = allowed.isEmpty ? "all models" : allowed.joined(separator: ", ")
             let blocked = (config.blacklistedModels ?? []).filter { !$0.isEmpty }
             let blockedText = blocked.isEmpty ? "" : " · blocked: \(blocked.joined(separator: ", "))"
+            let weightText = config.weight.map { weight in
+                " · weight \(weight == weight.rounded() ? String(format: "%.0f", weight) : String(format: "%.2f", weight))"
+            } ?? ""
             return ProviderAccessRow(id: "\(account.id)-access-\(provider)-\(occurrence)",
                                      provider: provider,
-                                     detail: "\(allowedText)\(blockedText)")
+                                     detail: "\(allowedText)\(blockedText)\(weightText)")
         }
     }
-
-    private func providerRows(_ quota: QuotaResponse) -> [ProviderRow] {
-        struct Accumulated {
-            var budget: Budget?
-            var spend: Double = 0
-        }
-        var rows: [String: Accumulated] = [:]
-        for config in quota.providerConfigs ?? [] {
-            let provider = config.provider ?? "Unknown provider"
-            rows[provider, default: Accumulated()].budget = config.budgets?.first
-        }
-        for budget in quota.budgets ?? [] {
-            for usage in budget.perModelUsage ?? [] {
-                guard let provider = usage.provider else { continue }
-                rows[provider, default: Accumulated()].spend += usage.totalCost ?? 0
-            }
-        }
-        return rows.map { provider, value in
-            let detail: String
-            if let budget = value.budget {
-                let used = budget.currentUsage ?? 0
-                detail = "\(fmtMoney(used)) / \(fmtMoney(budget.effectiveLimit)) · \(String(format: "%.0f%%", budget.effectiveLimit > 0 ? used / budget.effectiveLimit * 100 : 0))"
-            } else {
-                detail = "\(fmtMoney(value.spend)) spent this cycle"
-            }
-            return ProviderRow(id: "\(account.id)-provider-\(provider)", provider: provider, detail: detail)
-        }.sorted { $0.provider.localizedCaseInsensitiveCompare($1.provider) == .orderedAscending }
-    }
-}
-
-private struct IdentifiedUsage: Identifiable {
-    let id: String
-    let usage: PerModelUsage
 }

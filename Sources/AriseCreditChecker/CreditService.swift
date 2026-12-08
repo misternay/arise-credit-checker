@@ -75,6 +75,64 @@ func fetchQuota(baseURL: String,
     }.resume()
 }
 
+/// Reads per-key skill usage the same way the gateway's /check-budget/ page
+/// does: the virtual key goes in `X-Api-Key` for every key format. It does not
+/// write the debug dump, so `last_response.json` keeps holding the quota.
+func fetchSkillUsage(baseURL: String,
+                     apiKey: String,
+                     completion: @escaping (Result<SkillUsageResponse, FetchError>) -> Void) {
+    let trimmedBaseURL = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    guard let url = URL(string: trimmedBaseURL + AppConfiguration.skillUsageEndpoint) else {
+        completion(.failure(.other("invalid URL")))
+        return
+    }
+
+    var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+    request.httpMethod = "GET"
+    request.setValue(apiKey, forHTTPHeaderField: "X-Api-Key")
+    request.setValue("application/json", forHTTPHeaderField: "Accept")
+
+    URLSession.shared.dataTask(with: request) { data, response, error in
+        if let error {
+            completion(.failure(.other(error.localizedDescription)))
+            return
+        }
+        guard let httpResponse = response as? HTTPURLResponse else {
+            completion(.failure(.other("no response")))
+            return
+        }
+        switch httpResponse.statusCode {
+        case 200...299:
+            break
+        case 401, 403:
+            completion(.failure(.unavailable("Skill usage is not available for this key")))
+            return
+        case 404:
+            completion(.failure(.unavailable("The skill tracker was not found on the gateway")))
+            return
+        default:
+            completion(.failure(.http(httpResponse.statusCode,
+                                      HTTPURLResponse.localizedString(forStatusCode: httpResponse.statusCode))))
+            return
+        }
+        guard let data, !data.isEmpty else {
+            completion(.failure(.other("empty body")))
+            return
+        }
+        let contentType = (httpResponse.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+        let firstByte = data.first { !Character(UnicodeScalar($0)).isWhitespace }
+        if contentType.contains("html") || firstByte == 0x3C {
+            completion(.failure(.other("received HTML, not JSON")))
+            return
+        }
+        do {
+            completion(.success(try JSONDecoder().decode(SkillUsageResponse.self, from: data)))
+        } catch {
+            completion(.failure(.other("parse error: \(error.localizedDescription)")))
+        }
+    }.resume()
+}
+
 private func dumpDebug(_ data: Data) {
     guard let debugDumpURL else { return }
     try? data.write(to: debugDumpURL, options: .atomic)

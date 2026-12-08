@@ -7,8 +7,18 @@ struct OverviewView: View {
     let onAddAccount: () -> Void
 
     var body: some View {
+        let pools = model.providerPools
         VStack(alignment: .leading, spacing: 16) {
             SummaryCard(totals: model.totals)
+
+            if !pools.isEmpty {
+                AriseSectionHeader(title: "Provider budgets", detail: "\(pools.count) provider group\(pools.count == 1 ? "" : "s")")
+                VStack(spacing: 10) {
+                    ForEach(pools) { pool in
+                        ProviderPoolView(pool: pool)
+                    }
+                }
+            }
 
             AriseSectionHeader(title: "Accounts", detail: model.accounts.isEmpty ? nil : "\(model.accounts.count)")
             if model.accounts.isEmpty {
@@ -36,8 +46,13 @@ struct OverviewView: View {
                 warningCallout
             }
 
-            AriseSectionHeader(title: "Spend by model", detail: "current data")
-            SpendChart(items: model.spendItems)
+            if let skills = model.skillUsage {
+                AriseSectionHeader(title: "Skill usage", detail: model.accounts.count > 1 ? "all accounts" : nil)
+                SkillUsageList(summary: skills, maxItems: 5, showsAccountCount: model.accounts.count > 1)
+            }
+
+            AriseSectionHeader(title: "Usage by model", detail: "this budget cycle")
+            ModelUsageList(items: model.modelUsage, totals: model.usageTotals)
         }
     }
 

@@ -69,12 +69,6 @@ struct CreditTotals {
     var isUncapped: Bool { hasSuccessfulData && !hasBudget }
 }
 
-struct SpendItem: Identifiable {
-    let id: String
-    let label: String
-    let amount: Double
-}
-
 struct ActivityEvent: Identifiable {
     enum Level {
         case success, warning, error
@@ -95,13 +89,22 @@ final class CreditDashboardModel: ObservableObject {
     @Published private(set) var isRefreshing = false
     @Published private(set) var lastRefresh: Date?
     @Published var selectedSection: DashboardSection = .overview
+    /// Skill-tracker results per account. Kept apart from `results` so a
+    /// key without skill access never counts as an account error or changes
+    /// the credit totals.
+    @Published private(set) var skillResults: [String: Result<SkillUsageResponse, FetchError>] = [:]
 
     private var pendingRefreshes = 0
+    /// The latest skill request per account; an older reply that lands after
+    /// an edit or removal is dropped.
+    private var skillRequestTokens: [String: UUID] = [:]
 
     init(settings: Settings = SettingsStore.shared.load(),
-         results: [String: Result<QuotaResponse, FetchError>] = [:]) {
+         results: [String: Result<QuotaResponse, FetchError>] = [:],
+         skillResults: [String: Result<SkillUsageResponse, FetchError>] = [:]) {
         self.settings = settings
         self.results = results
+        self.skillResults = skillResults
         self.lastRefresh = settings.lastRefresh
     }
 
@@ -153,22 +156,57 @@ final class CreditDashboardModel: ObservableObject {
                                               timeStyle: .short)
     }
 
-    var spendItems: [SpendItem] {
-        var items: [String: SpendItem] = [:]
-        for account in accounts {
-            guard case .success(let quota) = results[account.id] else { continue }
-            for budget in quota.budgets ?? [] {
-                for usage in budget.perModelUsage ?? [] {
-                    let model = usage.model ?? "Unknown model"
-                    let provider = usage.provider.map { " · \($0)" } ?? ""
-                    let id = "\(account.id):\(model):\(usage.provider ?? "")"
-                    let label = "\(model)\(provider)"
-                    let amount = (items[id]?.amount ?? 0) + (usage.totalCost ?? 0)
-                    items[id] = SpendItem(id: id, label: label, amount: amount)
-                }
-            }
+    /// Provider-family pools (DashScope, Huawei, …) merged across every
+    /// account that loaded. When several accounts contribute, each provider
+    /// budget row is labelled with its account name.
+    var providerPools: [ProviderPool] {
+        let loaded = accounts.compactMap { account -> (Account, QuotaResponse)? in
+            guard let quota = quota(for: account) else { return nil }
+            return (account, quota)
         }
-        return items.values.sorted { $0.amount > $1.amount }
+        let labelAccounts = loaded.count > 1
+        return mergeProviderPools(loaded.map { account, quota in
+            makeProviderPools(for: quota, idPrefix: "\(account.id):").map { pool in
+                guard labelAccounts else { return pool }
+                var pool = pool
+                pool.subBudgets = pool.subBudgets.map { subBudget in
+                    var subBudget = subBudget
+                    subBudget.scope = account.name
+                    return subBudget
+                }
+                return pool
+            }
+        })
+    }
+
+    /// Per-model usage merged across every account that loaded.
+    var modelUsage: [ModelUsageDetail] {
+        mergeModelUsageDetails(accounts.flatMap { account -> [ModelUsageDetail] in
+            guard let quota = quota(for: account) else { return [] }
+            return modelUsageDetails(primaryModelUsage(quota))
+        })
+    }
+
+    var usageTotals: UsageTotals { UsageTotals(modelUsage) }
+
+    /// Skill usage merged across every account whose skill tracker answered;
+    /// `nil` until at least one did.
+    var skillUsage: SkillUsageSummary? {
+        let responses = accounts.compactMap { account -> SkillUsageResponse? in
+            guard case .success(let response) = skillResults[account.id] else { return nil }
+            return response
+        }
+        return responses.isEmpty ? nil : summarizeSkillUsage(responses)
+    }
+
+    func skillUsage(for account: Account) -> SkillUsageSummary? {
+        guard case .success(let response) = skillResults[account.id] else { return nil }
+        return summarizeSkillUsage([response])
+    }
+
+    func skillUsageError(for account: Account) -> FetchError? {
+        guard case .failure(let error) = skillResults[account.id] else { return nil }
+        return error
     }
 
     func result(for account: Account) -> Result<QuotaResponse, FetchError>? {
@@ -255,6 +293,7 @@ final class CreditDashboardModel: ObservableObject {
         isRefreshing = true
         pendingRefreshes = accountsToRefresh.count
         for account in accountsToRefresh {
+            refreshSkillUsage(for: account)
             fetchQuota(baseURL: account.baseURL, apiKey: account.apiKey) { [weak self] result in
                 DispatchQueue.main.async {
                     guard let self else { return }
@@ -283,11 +322,33 @@ final class CreditDashboardModel: ObservableObject {
         }
     }
 
+    /// Fetches skill usage on its own track: it never touches `results`,
+    /// `isRefreshing` or the refresh activity line.
+    private func refreshSkillUsage(for account: Account) {
+        let token = UUID()
+        skillRequestTokens[account.id] = token
+        fetchSkillUsage(baseURL: account.baseURL, apiKey: account.apiKey) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self, self.skillRequestTokens[account.id] == token else { return }
+                self.skillResults[account.id] = result
+            }
+        }
+    }
+
+    private func forgetSkillUsage(for id: String) {
+        skillRequestTokens.removeValue(forKey: id)
+        skillResults.removeValue(forKey: id)
+    }
+
     func addAccount(_ account: Account) {
         settings.accounts.append(account)
         SettingsStore.shared.save(settings)
         recordActivity(title: "Account added", detail: account.name, level: .success)
+        let wasRefreshing = isRefreshing
         refreshAll()
+        // refreshAll() is a no-op while a refresh is running; skill usage has
+        // its own track, so fetch it for the new key directly in that case.
+        if wasRefreshing { refreshSkillUsage(for: account) }
     }
 
     func updateAccount(id: String, name: String, baseURL: String, apiKey: String) {
@@ -296,15 +357,21 @@ final class CreditDashboardModel: ObservableObject {
         settings.accounts[index].baseURL = baseURL
         if !apiKey.isEmpty { settings.accounts[index].apiKey = apiKey }
         results.removeValue(forKey: id)
+        forgetSkillUsage(for: id)
         SettingsStore.shared.save(settings)
         recordActivity(title: "Account updated", detail: settings.accounts[index].name, level: .success)
+        let wasRefreshing = isRefreshing
         refreshAll()
+        // Same as addAccount: don't leave the edited key without skill usage
+        // until the next poll when a refresh was already in flight.
+        if wasRefreshing { refreshSkillUsage(for: settings.accounts[index]) }
     }
 
     func removeAccount(id: String) {
         let removedName = settings.accounts.first(where: { $0.id == id })?.name
         settings.accounts.removeAll { $0.id == id }
         results.removeValue(forKey: id)
+        forgetSkillUsage(for: id)
         SettingsStore.shared.save(settings)
         if let removedName {
             recordActivity(title: "Account removed", detail: removedName, level: .warning)
