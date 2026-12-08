@@ -83,6 +83,12 @@ Run the model verification checks with:
 - **Native SwiftUI popover** — one click opens Overview, Accounts, and Activity.
 - **Multiple accounts** — each key gets a status row and expandable details for
   budgets, providers, rate limits, models, and the existing edit/remove actions.
+- **Provider budget pools** — DashScope and Huawei budgets (including their
+  `*_claude` routes) side by side, clamped to what the key budget still allows.
+- **Skill usage** — uses, share, and first/last use per skill, read from the
+  gateway's skill tracker (`/v1/skill-tracker/my-usage`).
+- **Usage by model** — tokens, input/output cost, share of spend, and cost per
+  request and per 1M tokens.
 - **Status-aware dashboard** — healthy, warning, critical, uncapped, loading,
   and error states are described with text and semantic color.
 - **Session activity** — refreshes and account changes are visible without

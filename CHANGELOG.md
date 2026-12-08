@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.0 — 2026-12-08
+
+- Fix ⌘V / ⌘C / ⌘X / ⌘A / ⌘Z in the Add/Edit account window (paste no longer needs right-click).
+- Split budgets into provider pools: DashScope (`dashscope` + `dashscope_claude`) and Huawei (`huawei` + `huawei_claude`). Each pool shows its provider budgets, what is left after the key budget is taken into account, and a warning colour driven by the fullest provider budget.
+- Show skill usage from the gateway's skill tracker (`/v1/skill-tracker/my-usage`): uses, share, first and last use, per account and merged on the Overview.
+- Show per-model usage detail: tokens, input/output cost split, share of spend, cost per request and per 1M tokens.
+- Show provider routing weight under Provider access.
+- `build.sh` now works from a fresh clone (it creates `.build/`).
+
 ## 1.1.1 — 2026-08-05
 
 - Replace the nested menu interface with a native SwiftUI popover containing Overview, Accounts, and Activity.
