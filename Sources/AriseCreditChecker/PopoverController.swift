@@ -9,6 +9,7 @@ final class PopoverController: NSObject, NSPopoverDelegate {
     private let popover: NSPopover
     private var modelSubscription: AnyCancellable?
     private var keyMonitor: Any?
+    private var outsideClickMonitor: Any?
 
     init(model: CreditDashboardModel) {
         self.model = model
@@ -25,6 +26,7 @@ final class PopoverController: NSObject, NSPopoverDelegate {
     deinit {
         modelSubscription?.cancel()
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        if let outsideClickMonitor { NSEvent.removeMonitor(outsideClickMonitor) }
     }
 
     private func configurePopover() {
@@ -125,6 +127,48 @@ final class PopoverController: NSObject, NSPopoverDelegate {
     private func showPopover() {
         guard let button = statusItem.button else { return }
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+    }
+
+    // MARK: NSPopoverDelegate
+
+    /// `.transient` alone does not close the popover here: clicking a status
+    /// item does not activate an `.accessory` app, so AppKit never sees the
+    /// click that lands in another app. A global monitor does. It only gets
+    /// events sent to other apps, so clicks inside the popover and on the
+    /// status icon still reach us. Mouse events need no Accessibility
+    /// permission. Installed on willShow, not didShow, so a click during the
+    /// show animation is not missed.
+    func popoverWillShow(_ notification: Notification) {
+        removeOutsideClickMonitor()
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] _ in
+            self?.closeForOutsideClick()
+        }
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        // A late didClose from an earlier close can arrive after the popover
+        // was shown again; that show's monitor must stay.
+        guard !popover.isShown else { return }
+        removeOutsideClickMonitor()
+    }
+
+    private func closeForOutsideClick() {
+        // Keep the popover behind a Remove or Settings alert it opened.
+        guard NSApp.modalWindow == nil else { return }
+        // A click over the popover that another process received, such as the
+        // ⌘⇧4 screenshot overlay, is not a click outside it.
+        if let frame = popover.contentViewController?.view.window?.frame,
+           frame.contains(NSEvent.mouseLocation) {
+            return
+        }
+        popover.performClose(nil)
+    }
+
+    private func removeOutsideClickMonitor() {
+        if let outsideClickMonitor { NSEvent.removeMonitor(outsideClickMonitor) }
+        outsideClickMonitor = nil
     }
 
     private func presentAddAccount() {
