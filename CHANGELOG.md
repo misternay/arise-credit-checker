@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.1 — 2026-12-09
+
+- Close the popover when you click outside it, instead of only when you click the menu bar icon again. A ⌘⇧4 screenshot of the popover, or a Remove or Settings alert it opened, does not close it.
+
 ## 1.2.0 — 2026-12-08
 
 - Fix ⌘V / ⌘C / ⌘X / ⌘A / ⌘Z in the Add/Edit account window (paste no longer needs right-click).
